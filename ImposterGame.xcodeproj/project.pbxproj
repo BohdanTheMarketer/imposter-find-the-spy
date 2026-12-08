@@ -1337,8 +1337,8 @@
 			isa = XCRemoteSwiftPackageReference;
 			repositoryURL = "https://github.com/adaptyteam/AdaptySDK-iOS.git";
 			requirement = {
-				kind = upToNextMajorVersion;
-				minimumVersion = 4.1.0;
+				kind = exactVersion;
+				version = 4.1.3;
 			};
 		};
 		9CC73A844AD1E0DD09F7D1D8 /* XCRemoteSwiftPackageReference "AmplitudeSessionReplay-iOS" */ = {

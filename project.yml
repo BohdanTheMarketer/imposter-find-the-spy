@@ -10,8 +10,12 @@ packages:
     url: https://github.com/amplitude/AmplitudeSessionReplay-iOS
     from: 0.12.0
   Adapty:
+    # Pinned: Package.resolved is gitignored, and 4.6.x changed the Flow API
+    # (getFlowConfiguration needs preferredLocales, Action.custom carries arguments),
+    # so a fresh checkout on `from: 4.1.0` resolved 4.6.1 and failed to compile.
+    # Bump deliberately together with the paywall code.
     url: https://github.com/adaptyteam/AdaptySDK-iOS.git
-    from: 4.1.0
+    exactVersion: 4.1.3
   GoogleMobileAds:
     url: https://github.com/googleads/swift-package-manager-google-mobile-ads.git
     from: 12.0.0
