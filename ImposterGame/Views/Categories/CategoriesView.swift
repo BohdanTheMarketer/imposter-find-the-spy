@@ -19,13 +19,17 @@ private enum CategoryIconLoader {
         "bolt.fill": "category_bolt_fill",
         "music.note": "category_music_note",
         "map.fill": "category_map_fill",
-        "pumpkin": "category_pumpkin"
+        // Seasonal pack icons live in Resources/Assets.xcassets/Seasonal; until the art is bundled
+        // the card falls back to the SF Symbol of the same name.
+        "gift.fill": "category_christmas"
     ]
 
     static func uiImage(for icon: String) -> UIImage? {
         guard let fileName = fileNameByIcon[icon] else { return nil }
-        guard let filePath = Bundle.main.path(forResource: fileName, ofType: "png") else { return nil }
-        return UIImage(contentsOfFile: filePath)
+        if let filePath = Bundle.main.path(forResource: fileName, ofType: "png") {
+            return UIImage(contentsOfFile: filePath)
+        }
+        return UIImage(named: fileName)
     }
 }
 
@@ -526,7 +530,7 @@ struct CategoryCard: View {
             Text("categories.event_badge")
                 .font(.evolventa(size: 11, weight: .bold))
         }
-        .foregroundColor(.appTextOnAccent)
+        .foregroundColor(.seasonalOnAccent)
         .padding(.horizontal, 10)
         .padding(.vertical, 3)
         .background(
@@ -560,7 +564,7 @@ struct CategoryCard: View {
     private var selectedBadge: some View {
         Image(systemName: "checkmark")
             .font(.evolventa(size: 11, weight: .bold))
-            .foregroundColor(.appTextOnAccent)
+            .foregroundColor(category.isEvent ? .seasonalOnAccent : .appTextOnAccent)
             .padding(.horizontal, 8)
             .padding(.vertical, 3)
             .background(Capsule().fill(accent))
