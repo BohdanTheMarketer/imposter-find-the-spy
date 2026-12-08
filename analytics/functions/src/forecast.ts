@@ -1,16 +1,17 @@
-// Щоранку в Telegram: прогноз net на сьогодні з mart.renewals_due.
-// День — UTC (таймзона дашборду Adapty, змінити її не можна) і оплата за purchase_date нового періоду, як у дашборді Adapty (Apple списує ~8 год раніше,
-// тож на момент звіту частина «сьогоднішніх» оплат уже пройшла).
-//   прогноз = вже оплачені періоди, що закінчуються сьогодні
+// Щопонеділка в Telegram: підсумок минулого тижня і прогноз net на поточний.
+// Тиждень — пн–нд UTC (таймзона дашборду Adapty), гроші — net після VAT і комісії Apple (mart.payments / mart.renewals_due).
+//   прогноз = вже оплачені періоди, що закінчуються цього тижня
 //           + ще не оплачені з auto-renew × історична частка оплат (за 30 днів, зі згладжуванням)
+// Прогноз пишемо в raw.forecast_weekly, наступного понеділка порівнюємо з фактом.
 import { onSchedule } from "firebase-functions/v2/scheduler";
 import { defineSecret } from "firebase-functions/params";
 import { logger } from "firebase-functions/v2";
 import { BigQuery } from "@google-cloud/bigquery";
 import { adsHeaders, adsReport } from "./apple";
+import { WEEKLY_URL } from "./weekly";
+import { MONTHLY_URL } from "./monthly";
 
-const TZ = "Europe/Kiev"; // розклад і час окремих оплат у тексті
-const DAY_TZ = "UTC";     // межі днів — як в Adapty
+const TZ = "Europe/Kiev";
 const botToken = defineSecret("TELEGRAM_BOT_TOKEN");
 const chatId = defineSecret("TELEGRAM_CHAT_ID");
 const adsKey = defineSecret("APPLE_ADS_PRIVATE_KEY");
@@ -24,9 +25,10 @@ const bq = new BigQuery();
 const PRIOR = { trial: 0.85, renewal: 0.9 };
 const PRIOR_WEIGHT = 10;
 
-const SQL = `
+// Періоди, що закінчуються між @from і @to (дні UTC включно): оплачено / чекаємо / відвалились.
+const DUE_SQL = `
 WITH due AS (
-  SELECT * FROM mart.renewals_due WHERE DATE(due_at, '${DAY_TZ}') = CURRENT_DATE('${DAY_TZ}')
+  SELECT * FROM mart.renewals_due WHERE DATE(due_at, 'UTC') BETWEEN DATE(@from) AND DATE(@to)
 ),
 hist AS (
   SELECT kind,
@@ -40,11 +42,9 @@ hist AS (
 )
 SELECT
   k AS kind,
-  COUNT(due.kind)                                        AS total,
+  COUNT(due.kind)                                          AS total,
   COUNTIF(due.state IN ('paid', 'paid_late'))              AS paid,
   IFNULL(SUM(due.paid_net_usd), 0)                         AS paid_usd,
-  -- Adapty показує оплату лише з purchase_date, хоча Apple списав раніше
-  IFNULL(SUM(IF(due.paid_at > CURRENT_TIMESTAMP(), due.paid_net_usd, 0)), 0) AS paid_ahead_usd,
   COUNTIF(due.state = 'pending')                           AS pending,
   IFNULL(SUM(IF(due.state = 'pending', due.expected_net_usd, 0)), 0) AS pending_usd,
   COUNTIF(due.state = 'billing_retry')                     AS billing_retry,
@@ -55,262 +55,213 @@ LEFT JOIN due  ON due.kind = k
 LEFT JOIN hist ON hist.kind = k
 GROUP BY k`;
 
-const EXTRA_SQL = `
+// Гроші двох минулих тижнів за типом платежу. first_payment — trial → sub або покупка без trial.
+const REVENUE_SQL = `
+SELECT IF(pay_date >= DATE(@w1), 'w1', 'w2') AS wk, kind, COUNT(*) AS n, SUM(net_usd) AS net
+FROM mart.payments
+WHERE pay_date BETWEEN DATE(@w2) AND DATE(@w1e)
+GROUP BY 1, 2`;
+
+// Органіка і база. ASC приходить із затримкою і може мати дірки — asc_days показує, скільки днів є.
+const BASE_SQL = `
 SELECT
-  (SELECT COUNT(*) FROM mart.renewals_due
-    WHERE paid_at IS NOT NULL AND DATE(paid_at, '${DAY_TZ}') = DATE_SUB(CURRENT_DATE('${DAY_TZ}'), INTERVAL 1 DAY)) AS paid_yesterday,
-  (SELECT IFNULL(SUM(paid_net_usd), 0) FROM mart.renewals_due
-    WHERE paid_at IS NOT NULL AND DATE(paid_at, '${DAY_TZ}') = DATE_SUB(CURRENT_DATE('${DAY_TZ}'), INTERVAL 1 DAY)) AS paid_yesterday_usd`;
+  (SELECT COUNT(*) FROM mart.trials WHERE trial_date BETWEEN DATE(@w1) AND DATE(@w1e)) AS trials1,
+  (SELECT COUNT(*) FROM mart.trials WHERE trial_date BETWEEN DATE(@w2) AND DATE(@w2e)) AS trials2,
+  (SELECT COUNT(*) FROM mart.trials t JOIN mart.users u USING (user_id)
+    WHERE u.is_apple_ads AND t.trial_date BETWEEN DATE(@w1) AND DATE(@w1e)) AS trials1_asa,
+  (SELECT IFNULL(SUM(first_downloads), 0) FROM mart.installs_daily WHERE date BETWEEN DATE(@w1) AND DATE(@w1e)) AS installs1,
+  (SELECT IFNULL(SUM(first_downloads), 0) FROM mart.installs_daily WHERE date BETWEEN DATE(@w2) AND DATE(@w2e)) AS installs2,
+  (SELECT COUNT(DISTINCT event_date) FROM raw.asc_sales_daily WHERE event_date BETWEEN DATE(@w1) AND DATE(@w1e)) AS asc_days1,
+  (SELECT COUNT(DISTINCT event_date) FROM raw.asc_sales_daily WHERE event_date BETWEEN DATE(@w2) AND DATE(@w2e)) AS asc_days2,
+  (SELECT COUNTIF(status = 'active') FROM mart.subscriptions)                   AS active,
+  (SELECT COUNTIF(status = 'active' AND will_renew) FROM mart.subscriptions)    AS active_renew,
+  (SELECT COUNTIF(status = 'billing_retry') FROM mart.subscriptions)            AS billing_retry`;
 
-// Поштучно сьогоднішні оплати, які ще не видно в Adapty: очікувані і вже списані наперед.
-// Ціна в USD gross — щоб було видно, за скільки списання (старі підписники лишились на старій ціні ~$5, нові — ~$10).
-const DETAIL_SQL = `
-WITH fx AS (
-  SELECT currency, usd_per_unit FROM ref.fx_daily
-  QUALIFY ROW_NUMBER() OVER (PARTITION BY currency ORDER BY date DESC) = 1
-),
-d AS (
-  SELECT r.*, r.state = 'pending' AS pending,
-    IF(r.state = 'pending', r.expected_local, r.paid_local)       AS price_local,
-    IF(r.state = 'pending', r.expected_currency, r.paid_currency) AS currency,
-    IF(r.state = 'pending', r.expected_net_usd, r.paid_net_usd)   AS net_usd
-  FROM mart.renewals_due r
-  WHERE DATE(r.due_at, '${DAY_TZ}') = CURRENT_DATE('${DAY_TZ}')
-    AND (r.state = 'pending' OR r.paid_at > CURRENT_TIMESTAMP())
-)
-SELECT d.original_transaction_id, d.due_at, d.kind, d.pending, COALESCE(st.country, d.storefront) AS country,
-  FORMAT_TIMESTAMP('%H:%M', d.due_at, '${TZ}') AS due_time,
-  d.price_local, d.currency, d.price_local * IF(d.currency = 'USD', 1, fx.usd_per_unit) AS price_usd, d.net_usd
-FROM d
-LEFT JOIN fx ON fx.currency = d.currency
-LEFT JOIN ref.storefront st ON st.storefront = d.storefront
-ORDER BY d.due_at`;
+const PREV_SQL = `
+SELECT * FROM raw.forecast_weekly WHERE week_start = DATE(@w1)
+QUALIFY ROW_NUMBER() OVER (ORDER BY created_at DESC) = 1`;
 
-type DetailRow = {
-  original_transaction_id: string; due_at: { value: string };
-  kind: "trial" | "renewal"; pending: boolean; country: string; due_time: string;
-  price_local: number; currency: string; price_usd: number | null; net_usd: number;
-};
-
-const KIND_LABEL = { trial: "тріал → підписка", renewal: "продовження" };
-
-function detail(r: DetailRow) {
-  const price = r.currency === "USD" || r.price_usd === null
-    ? `${r.price_local} ${r.currency}`
-    : `${usd(r.price_usd)} (${r.price_local} ${r.currency})`;
-  return `   • ${r.due_time} ${KIND_LABEL[r.kind]}, ${r.country}: ${price} → ${usd(r.net_usd)} net`;
-}
-
-// Тріали, що стартували вчора; «живі» — не скасовані зараз. Net першого списання — ціна підписки
-// після тріалу в країні покупця (expected_net_usd з mart.renewals_due).
-const MARKETING_SQL = `
-SELECT
-  COUNT(*)                                             AS trials,
-  COUNTIF(t.not_cancelled)                             AS live,
-  IFNULL(SUM(IF(t.not_cancelled, r.expected_net_usd, 0)), 0) AS live_net_usd
-FROM mart.trials t
-LEFT JOIN mart.renewals_due r ON r.original_transaction_id = t.original_transaction_id AND r.kind = 'trial'
-WHERE DATE(t.trial_started_at, '${DAY_TZ}') = DATE_SUB(CURRENT_DATE('${DAY_TZ}'), INTERVAL 1 DAY)`;
-
-type MarketingRow = { trials: number; live: number; live_net_usd: number };
-
-// Вчорашній прогноз (raw.forecast_daily) проти факту: що сталося з кожною оплатою, на яку чекали.
-// failed — Apple пробував списати і не зміг (DID_FAIL_TO_RENEW біля due_at), навіть якщо потім скасували.
-const REVIEW_SQL = `
-WITH f AS (
-  SELECT * FROM raw.forecast_daily WHERE date = DATE_SUB(CURRENT_DATE('${DAY_TZ}'), INTERVAL 1 DAY)
-  QUALIFY ROW_NUMBER() OVER (ORDER BY created_at DESC) = 1
-),
-fact AS (
-  SELECT IFNULL(SUM(paid_net_usd), 0) AS fact_usd FROM mart.renewals_due
-  WHERE DATE(due_at, '${DAY_TZ}') = DATE_SUB(CURRENT_DATE('${DAY_TZ}'), INTERVAL 1 DAY)
-),
-fails AS (
-  SELECT DISTINCT original_transaction_id, DATE(event_at, '${DAY_TZ}') AS date FROM mart.subscription_events
-  WHERE notification_type = 'DID_FAIL_TO_RENEW'
-),
-items AS (
-  SELECT p.*, IFNULL(r.state, 'pending') AS state, IFNULL(r.paid_net_usd, 0) AS paid_usd,
-    fl.original_transaction_id IS NOT NULL AS failed
-  FROM f, UNNEST(f.pending) p
-  LEFT JOIN mart.renewals_due r ON r.original_transaction_id = p.original_transaction_id AND r.due_at = p.due_at
-  LEFT JOIN fails fl ON fl.original_transaction_id = p.original_transaction_id AND fl.date = DATE(p.due_at, '${DAY_TZ}')
-)
-SELECT f.forecast_usd, fact.fact_usd,
-  ARRAY(SELECT AS STRUCT i.kind, i.country, i.net_usd, i.chance, FORMAT_TIMESTAMP('%H:%M', i.due_at, '${TZ}') AS due_time,
-          i.state, i.paid_usd, i.failed FROM items i ORDER BY i.due_at) AS items
-FROM f, fact`;
-
-type ReviewItem = {
-  kind: "trial" | "renewal"; country: string; net_usd: number; chance: number; due_time: string;
-  state: string; paid_usd: number; failed: boolean;
-};
-type ReviewRow = { forecast_usd: number; fact_usd: number; items: ReviewItem[] };
-
-function outcome(i: ReviewItem) {
-  if (i.state === "paid" || i.state === "paid_late") return `✅ оплатив ${usd(i.paid_usd)}`;
-  if (i.state === "pending") return "⏳ ще не списалось";
-  if (i.failed && i.state === "billing_retry") return "💳 Apple не зміг списати гроші з картки, ще пробуватиме кілька днів";
-  if (i.failed) return "💳 Apple не зміг списати гроші з картки, після цього підписку скасували";
-  return "❌ вимкнув автопродовження до списання";
-}
-
-function review(r: ReviewRow | undefined) {
-  if (!r) return [];
-  const diff = r.fact_usd - r.forecast_usd;
-  const head = `<b>🔍 Вчора: прогноз ${usd(r.forecast_usd)} → факт ${usd(r.fact_usd)}</b>`;
-  if (Math.abs(diff) < Math.max(1, r.forecast_usd * 0.05)) return [`${head} — прогноз справдився 🎯`];
-  const lines = [`${head} (${diff >= 0 ? "+" : "−"}${usd(Math.abs(diff))})`];
-  // Внесок кожної оплати: факт мінус те, що на неї закладали (net × шанс).
-  let explained = 0;
-  for (const i of r.items) {
-    const delta = i.paid_usd - i.net_usd * i.chance;
-    explained += delta;
-    lines.push(`   • ${i.due_time} ${KIND_LABEL[i.kind]}, ${i.country}: ${outcome(i)} ` +
-      `(закладали ${usd(i.net_usd * i.chance)}, ${delta >= 0 ? "+" : "−"}${usd(Math.abs(delta))})`);
-  }
-  const rest = diff - explained;
-  if (Math.abs(rest) >= 0.5) {
-    lines.push(`   • інше ${rest >= 0 ? "+" : "−"}${usd(Math.abs(rest))} — оплати, яких на ранок ще не було видно, або повернення`);
-  }
-  return lines;
-}
-
-// Spend усіх кампаній за UTC-день (як тріали в Adapty), USD без VAT. Напряму з API, а не з BigQuery:
-// о 09:00 тут свіжіше, ніж у raw.apple_ads_keyword_daily після refreshWarehouse о 06:00.
-async function adsSpend(date: string): Promise<number> {
-  const rows = await adsReport(await adsHeaders(adsKey.value()), "campaigns", date, date);
-  return rows.flatMap((r) => r.granularity ?? []).reduce((s, g) => s + Number(g.localSpend?.amount ?? 0), 0);
-}
-
-function marketing(m: MarketingRow, spend: number | null) {
-  const lines = ["<b>📣 Marketing вчора</b>"];
-  if (spend === null) return [...lines, "Spend: Apple Ads не відповів, див. логи"].join("\n");
-  const cost = spend * (1 + ADS_VAT);
-  lines.push(`💸 Spend: ${usd(cost)} з VAT ${Math.round(ADS_VAT * 100)}% (${usd(spend)} без VAT)`);
-  lines.push(`🎯 CPT: ${m.trials ? usd(cost / m.trials) : "—"} (тріалів: ${m.trials}, живих: ${m.live})`);
-  lines.push(`🔮 Predicted Cohort ROAS 3d: ${cost ? `${Math.round((m.live_net_usd / cost) * 100)}%` : "—"}` +
-    ` (${m.live} × net підписки = ${usd(m.live_net_usd)} / spend з VAT)`);
-  return lines.join("\n");
-}
-
-type KindRow = {
+type DueRow = {
   kind: "trial" | "renewal";
-  total: number; paid: number; paid_usd: number; paid_ahead_usd: number;
+  total: number; paid: number; paid_usd: number;
   pending: number; pending_usd: number;
   billing_retry: number; cancelled: number;
   hist_ok: number | null; hist_n: number | null;
 };
+type RevRow = { wk: "w1" | "w2"; kind: "first_payment" | "renewal" | "refund"; n: number; net: number };
+type BaseRow = {
+  trials1: number; trials2: number; trials1_asa: number; installs1: number; installs2: number;
+  asc_days1: number; asc_days2: number; active: number; active_renew: number; billing_retry: number;
+};
+type PrevRow = { forecast_usd: number; already_usd: number; active_subs: number | null };
 
 const usd = (v: number) => `$${v.toFixed(2)}`;
 const round2 = (v: number) => Math.round(v * 100) / 100;
-
+const pct = (a: number, b: number) => (b ? `${Math.round((a / b) * 100)}%` : "—");
+const delta = (cur: number, prev: number) => {
+  if (!prev) return "";
+  const d = Math.round(((cur - prev) / Math.abs(prev)) * 100);
+  return ` (${d >= 0 ? "+" : ""}${d}% до тижня раніше)`;
+};
 const pick = <T>(xs: T[]) => xs[Math.floor(Math.random() * xs.length)];
 
-// Нульові рядки ховаємо, щоб не читати «0, 0, 0».
-function section(title: string, paidLabel: string, r: KindRow, rate: number) {
-  if (!r.total) return `<b>${title}:</b> сьогодні нікого`;
-  const lines = [`<b>${title}: ${r.total}</b>`];
-  if (r.paid) lines.push(`✅ ${paidLabel}: ${r.paid} — ${usd(r.paid_usd)}`);
-  if (r.pending) lines.push(`⏳ чекають списання: ${r.pending} (шанс оплати ${Math.round(rate * 100)}%)`);
-  if (r.billing_retry) lines.push(`🔁 billing retry: ${r.billing_retry}`);
-  if (r.cancelled) lines.push(`❌ скасували: ${r.cancelled}`);
-  return lines.join("\n");
+const addDays = (d: string, n: number) => new Date(Date.parse(d + "T00:00:00Z") + n * 86400e3).toISOString().slice(0, 10);
+const mondayOf = (d: string) => addDays(d, -((new Date(d + "T00:00:00Z").getUTCDay() + 6) % 7));
+const ddmm = (d: string) => `${d.slice(8, 10)}.${d.slice(5, 7)}`;
+const span = (from: string) => `${ddmm(from)}–${ddmm(addDays(from, 6))}`;
+
+const KIND_LABEL = { trial: "Тріали → підписка", renewal: "Продовження" };
+
+/** Тижні: w0 — поточний (UTC), w1 — минулий, w2 — позаминулий; *e — неділя тижня. */
+export function weeks(now = new Date()) {
+  const w0 = mondayOf(now.toISOString().slice(0, 10));
+  const w1 = addDays(w0, -7), w2 = addDays(w0, -14);
+  return { w0, w0e: addDays(w0, 6), w1, w1e: addDays(w0, -1), w2, w2e: addDays(w1, -1) };
 }
 
-// Частини рахуємо від округлених сум, щоб у повідомленні складалось до цента.
-function paidLines(already: number, ahead: number, rows: DetailRow[]) {
-  if (!ahead) return [`✅ Вже списано: ${usd(already)} net — усе вже видно в Adapty`];
+// Spend усіх кампаній за дні UTC, USD без VAT. Напряму з API — свіжіше, ніж raw.apple_ads_keyword_daily.
+async function adsSpend(from: string, to: string): Promise<number> {
+  const rows = await adsReport(await adsHeaders(adsKey.value()), "campaigns", from, to);
+  return rows.flatMap((r) => r.granularity ?? []).reduce((s, g) => s + Number(g.localSpend?.amount ?? 0), 0);
+}
+
+function revenueBlock(rev: RevRow[], w: ReturnType<typeof weeks>) {
+  const get = (wk: RevRow["wk"], kind: RevRow["kind"]) => rev.find((r) => r.wk === wk && r.kind === kind);
+  const total = (wk: RevRow["wk"]) => rev.filter((r) => r.wk === wk).reduce((s, r) => s + r.net, 0);
+  const t1 = total("w1"), t2 = total("w2");
+  const lines = [`<b>💰 Revenue ${span(w.w1)}: ${usd(t1)} net</b>${delta(t1, t2)}`];
+  const first = get("w1", "first_payment"), ren = get("w1", "renewal"), ref = get("w1", "refund");
+  if (first) lines.push(`🧪 перші оплати (trial → sub і без trial): ${first.n} — ${usd(first.net)}`);
+  if (ren) lines.push(`🔄 продовження: ${ren.n} — ${usd(ren.net)}`);
+  if (ref) lines.push(`↩️ refund: ${ref.n} — −${usd(Math.abs(ref.net))}`);
+  if (!first && !ren && !ref) lines.push("Оплат не було");
+  return lines;
+}
+
+function reviewBlock(prev: PrevRow | undefined, fact: number) {
+  if (!prev) return [];
+  const diff = fact - prev.forecast_usd;
+  const head = `<b>🔍 Прогноз минулого тижня ${usd(prev.forecast_usd)} → факт ${usd(fact)}</b>`;
+  if (Math.abs(diff) < Math.max(1, prev.forecast_usd * 0.05)) return [`${head} — справдився 🎯`];
+  return [`${head} (${diff >= 0 ? "+" : "−"}${usd(Math.abs(diff))})`];
+}
+
+function retentionBlock(due: Record<DueRow["kind"], DueRow>, w: ReturnType<typeof weeks>) {
+  const lines = [`<b>📉 Що сталося з періодами, що закінчились ${span(w.w1)}</b>`];
+  for (const k of ["trial", "renewal"] as const) {
+    const r = due[k];
+    if (!r.total) { lines.push(`${KIND_LABEL[k]}: нікого`); continue; }
+    const parts = [`оплатили ${r.paid} (${pct(r.paid, r.total)})`];
+    if (r.cancelled) parts.push(`скасували ${r.cancelled}`);
+    if (r.billing_retry) parts.push(`billing retry ${r.billing_retry}`);
+    if (r.pending) parts.push(`ще чекаємо ${r.pending}`);
+    lines.push(`${KIND_LABEL[k]}: ${r.total} — ${parts.join(", ")}`);
+  }
+  return lines;
+}
+
+function forecastBlock(due: Record<DueRow["kind"], DueRow>, rate: (k: DueRow["kind"]) => number, forecast: number, w: ReturnType<typeof weeks>) {
+  const lines = [`<b>🔮 Прогноз ${span(w.w0)}: ${usd(forecast)} net</b>`];
+  for (const k of ["trial", "renewal"] as const) {
+    const r = due[k];
+    if (!r.total) continue;
+    const parts = [];
+    if (r.paid) parts.push(`вже оплачено ${r.paid} — ${usd(r.paid_usd)}`);
+    if (r.pending) parts.push(`чекаємо ${r.pending} на ${usd(r.pending_usd)}, шанс оплати ${Math.round(rate(k) * 100)}%`);
+    if (r.cancelled) parts.push(`вже скасували ${r.cancelled}`);
+    lines.push(`${KIND_LABEL[k]}: ${r.total}${parts.length ? ` — ${parts.join("; ")}` : ""}`);
+  }
+  if (!due.trial.total && !due.renewal.total) lines.push("Цього тижня списань не чекаємо");
+  return lines;
+}
+
+function baseBlock(b: BaseRow, prev: PrevRow | undefined) {
+  const d = prev?.active_subs != null ? b.active - prev.active_subs : null;
+  const lines = [`<b>👥 Підписна база: ${b.active} активних</b>${d === null ? "" : ` (${d >= 0 ? "+" : ""}${d} за тиждень)`}`];
+  lines.push(`з auto-renew: ${b.active_renew} (${pct(b.active_renew, b.active)})`);
+  if (b.billing_retry) lines.push(`🔁 billing retry: ${b.billing_retry}`);
+  return lines;
+}
+
+function organicBlock(b: BaseRow, w: ReturnType<typeof weeks>) {
+  const lines = [`<b>🌱 Нові юзери ${span(w.w1)}</b>`];
+  if (!b.asc_days1) {
+    lines.push("Installs: даних ASC за тиждень немає (refreshWarehouse не завантажив звіти — див. логи)");
+  } else if (b.asc_days1 < 7) {
+    lines.push(`Installs: ASC віддав лише ${b.asc_days1} з 7 днів — цифра неповна` + (b.asc_days1 ? `, є ${b.installs1}` : ""));
+  } else {
+    lines.push(`Installs (first-time, ASC): ${b.installs1}${b.asc_days2 === 7 ? delta(b.installs1, b.installs2) : ""}`);
+  }
+  lines.push(`Нові тріали: ${b.trials1}${delta(b.trials1, b.trials2)}` +
+    (b.asc_days1 === 7 && b.installs1 ? `, install → trial ${pct(b.trials1, b.installs1)}` : ""));
+  return lines;
+}
+
+function marketingBlock(spend: number | null, trialsAsa: number) {
+  if (spend === null) return ["<b>📣 Marketing:</b> Apple Ads не відповів, див. логи"];
+  if (!spend) return ["📣 Apple Ads: трафік на паузі, spend $0"];
+  const cost = spend * (1 + ADS_VAT);
   return [
-    `✅ Вже списано: ${usd(already)} net`,
-    `   • в Adapty вже видно: ${usd(already - ahead)}`,
-    `   • ще ${usd(round2(already) - round2(already - ahead))} Apple вже списав, але в Adapty поки не відображається — ` +
-      `Adapty показує оплату з початку нового періоду, а Apple списує гроші ~на 8 год раніше:`,
-    ...rows.map((r) => `   ${detail(r)}`),
+    "<b>📣 Marketing минулого тижня</b>",
+    `💸 Spend: ${usd(cost)} з VAT (${usd(spend)} без VAT)`,
+    `🎯 CPT: ${trialsAsa ? usd(cost / trialsAsa) : "—"} (тріалів з ASA: ${trialsAsa})`,
   ];
 }
 
-function pendingLines(expected: number, rows: DetailRow[], rate: (k: DetailRow["kind"]) => number) {
-  if (!rows.length) return ["⏳ Більше сьогодні нічого не чекаємо"];
-  const chances = (["trial", "renewal"] as const)
-    .filter((k) => rows.some((r) => r.kind === k))
-    .map((k) => `${KIND_LABEL[k]} ${Math.round(rate(k) * 100)}%`).join(", ");
-  return [
-    `⏳ Ще чекаємо: ~${usd(expected)} net — ${rows.length} ${plural(rows.length, ["оплата", "оплати", "оплат"])} з урахуванням шансу (${chances}):`,
-    ...rows.map(detail),
-  ];
-}
-
-const plural = (n: number, [one, few, many]: string[]) =>
-  n % 10 === 1 && n % 100 !== 11 ? one : n % 10 >= 2 && n % 10 <= 4 && (n % 100 < 10 || n % 100 >= 20) ? few : many;
-
-function verdict(forecast: number, yesterday: number) {
-  if (!yesterday) return "";
-  const d = (forecast - yesterday) / yesterday;
-  const pct = `${d >= 0 ? "+" : ""}${Math.round(d * 100)}%`;
-  if (d >= 0.15) return `📈 ${pct} до вчора — ${pick(["день обіцяє бути жирним", "Apple сьогодні щедрий", "ростемо"])}`;
-  if (d <= -0.15) return `📉 ${pct} до вчора — ${pick(["тихий день, не панікуємо", "пауза перед ривком", "вчора було краще, але ще не вечір"])}`;
-  return `➡️ ${pct} до вчора — стабільно`;
-}
-
-export async function buildForecast() {
-  const yesterday = new Date(Date.now() - 86400e3).toLocaleDateString("sv-SE", { timeZone: DAY_TZ });
-  const [[rows], [details], [[extra]], [[mkt]], [[prev]], spend] = await Promise.all([
-    bq.query({ query: SQL, location: "US" }),
-    bq.query({ query: DETAIL_SQL, location: "US" }),
-    bq.query({ query: EXTRA_SQL, location: "US" }),
-    bq.query({ query: MARKETING_SQL, location: "US" }),
-    bq.query({ query: REVIEW_SQL, location: "US" }),
+export async function buildWeeklyReport(now = new Date()) {
+  const w = weeks(now);
+  const q = (query: string, params: Record<string, string> = {}) => bq.query({ query, params, location: "US" }).then(([r]) => r);
+  const [thisWeek, lastWeek, rev, [base], prevRows, spend] = await Promise.all([
+    q(DUE_SQL, { from: w.w0, to: w.w0e }),
+    q(DUE_SQL, { from: w.w1, to: w.w1e }),
+    q(REVENUE_SQL, w),
+    q(BASE_SQL, w),
+    // Таблиці ще може не бути (перший запуск) — тоді просто без блоку «прогноз → факт».
+    q(PREV_SQL, w).catch((e) => { logger.warn("forecast_weekly", String(e)); return []; }),
     // Без spend повідомлення все одно має піти.
-    adsSpend(yesterday).catch((e) => { logger.error("apple ads spend", e); return null; }),
+    adsSpend(w.w1, w.w1e).catch((e) => { logger.error("apple ads spend", e); return null; }),
   ]);
-  const byKind = Object.fromEntries((rows as KindRow[]).map((r) => [r.kind, r])) as Record<KindRow["kind"], KindRow>;
-  const rate = (k: KindRow["kind"]) =>
-    ((byKind[k].hist_ok ?? 0) + PRIOR[k] * PRIOR_WEIGHT) / ((byKind[k].hist_n ?? 0) + PRIOR_WEIGHT);
+  const byKind = (rows: DueRow[]) => Object.fromEntries(rows.map((r) => [r.kind, r])) as Record<DueRow["kind"], DueRow>;
+  const due0 = byKind(thisWeek as DueRow[]), due1 = byKind(lastWeek as DueRow[]);
+  const rate = (k: DueRow["kind"]) =>
+    ((due0[k].hist_ok ?? 0) + PRIOR[k] * PRIOR_WEIGHT) / ((due0[k].hist_n ?? 0) + PRIOR_WEIGHT);
 
-  const trial = byKind.trial, renewal = byKind.renewal;
-  const already = trial.paid_usd + renewal.paid_usd;
-  const ahead = trial.paid_ahead_usd + renewal.paid_ahead_usd;
-  const expected = trial.pending_usd * rate("trial") + renewal.pending_usd * rate("renewal");
-  const forecast = already + expected;
-  const pendingRows = (details as DetailRow[]).filter((r) => r.pending);
-  const aheadRows = (details as DetailRow[]).filter((r) => !r.pending);
-  const today = new Date().toLocaleDateString("uk-UA", { timeZone: DAY_TZ, day: "2-digit", month: "2-digit" });
-  const prevReview = review(prev as ReviewRow | undefined);
+  const already = due0.trial.paid_usd + due0.renewal.paid_usd;
+  const forecast = already + due0.trial.pending_usd * rate("trial") + due0.renewal.pending_usd * rate("renewal");
+  const fact1 = due1.trial.paid_usd + due1.renewal.paid_usd;
+  const b = base as BaseRow;
+  const prev = (prevRows as PrevRow[])[0];
 
-  // Що запам'ятати, щоб завтра пояснити різницю з фактом.
+  // Що запам'ятати, щоб наступного понеділка порівняти з фактом.
   const log = {
-    date: new Date().toLocaleDateString("sv-SE", { timeZone: DAY_TZ }),
+    week_start: w.w0,
     forecast_usd: round2(forecast),
     already_usd: round2(already),
-    pending: pendingRows.map((r) => ({
-      original_transaction_id: r.original_transaction_id, due_at: r.due_at.value, kind: r.kind, country: r.country,
-      net_usd: r.net_usd, chance: rate(r.kind),
-    })),
+    active_subs: b.active,
     created_at: new Date().toISOString(),
   };
 
   const text = [
-    `Шановні оунери, до вашої уваги прогноз по ревеню на сьогодні, <b>${today}</b> (день за UTC, як в Adapty; час оплат — за Києвом):`,
+    `Шановні оунери, тижневий звіт за <b>${span(w.w1)}</b> і прогноз на <b>${span(w.w0)}</b> (дні за UTC, як в Adapty):`,
     "",
-    `💰 Прогноз: <b>${usd(forecast)} net</b>`,
-    verdict(forecast, extra.paid_yesterday_usd),
+    ...revenueBlock(rev as RevRow[], w),
     "",
-    ...paidLines(already, ahead, aheadRows),
+    ...reviewBlock(prev, fact1),
     "",
-    ...pendingLines(expected, pendingRows, rate),
+    ...forecastBlock(due0, rate, forecast, w),
     "",
-    section("🧪 Тріали закінчуються", "сконвертились", trial, rate("trial")),
+    ...baseBlock(b, prev),
     "",
-    section("🔄 Продовження підписок", "продовжили", renewal, rate("renewal")),
+    ...retentionBlock(due1, w),
     "",
-    `📅 Вчора: ${usd(extra.paid_yesterday_usd)} net, оплат: ${extra.paid_yesterday}`,
+    ...organicBlock(b, w),
     "",
-    ...prevReview,
+    ...marketingBlock(spend, Number(b.trials1_asa)),
     "",
-    marketing(mkt as MarketingRow, spend),
+    // Обидві вкладки оновлено о 08:30 — до звіту о 09:00.
+    `📊 Таблиці (оновлено сьогодні): <a href="${WEEKLY_URL}">Weekly</a> · <a href="${MONTHLY_URL}">I_monthly</a>`,
     "",
-    pick(["Гарного дня і жирних конверсій.", "Хай chargeback-и обходять нас стороною.", "Тримаємо курс.", "Працюємо далі."]),
+    pick(["Гарного тижня.", "Хай chargeback-и обходять нас стороною.", "Тримаємо курс.", "Працюємо далі."]),
   ].filter((l, i, a) => l !== "" || a[i - 1] !== "").join("\n");
   return { text, log };
 }
@@ -319,18 +270,19 @@ async function sendTelegram(text: string) {
   const res = await fetch(`https://api.telegram.org/bot${botToken.value()}/sendMessage`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ chat_id: chatId.value(), text, parse_mode: "HTML" }),
+    body: JSON.stringify({ chat_id: chatId.value(), text, parse_mode: "HTML", disable_web_page_preview: true }),
   });
   if (!res.ok) throw new Error(`telegram ${res.status}: ${await res.text()}`);
 }
 
-export const revenueForecast = onSchedule(
-  { schedule: "0 9 * * *", timeZone: TZ, region: "us-central1", secrets: [botToken, chatId, adsKey], retryCount: 2 },
+// Пн 09:00 Kyiv — після weeklyPayback (08:30), який оновлює вкладки Weekly та I_monthly.
+export const weeklyReport = onSchedule(
+  { schedule: "0 9 * * 1", timeZone: TZ, region: "us-central1", secrets: [botToken, chatId, adsKey], retryCount: 2 },
   async () => {
-    const { text, log } = await buildForecast();
-    logger.info("revenue forecast", { text });
-    // Без запису завтра просто не буде блоку «прогноз → факт» — повідомлення важливіше.
-    await bq.dataset("raw").table("forecast_daily").insert([log]).catch((e) => logger.error("forecast log", e));
+    const { text, log } = await buildWeeklyReport();
+    logger.info("weekly report", { text });
+    // Без запису наступного тижня просто не буде блоку «прогноз → факт» — повідомлення важливіше.
+    await bq.dataset("raw").table("forecast_weekly").insert([log]).catch((e) => logger.error("forecast log", e));
     await sendTelegram(text);
   },
 );

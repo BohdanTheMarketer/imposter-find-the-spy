@@ -7,11 +7,12 @@
 | `ingest` `POST /app/txmap` | застосунок, `Transaction.currentEntitlements` | `raw.app_transactions_map` |
 | `appstoreNotifications` | Adapty («URL for forwarding raw Apple events») | `raw.appstore_notifications` |
 | `refreshWarehouse` | Cloud Scheduler, щодня 06:00 Europe/Kiev | останні 7 днів (дні UTC): `raw.apple_ads_keyword_daily`, `raw.asc_subscriber_daily`, `raw.asc_sales_daily`, `ref.fx_daily` (секрети `APPLE_ADS_PRIVATE_KEY`, `ASC_API_KEY`) |
-| `revenueForecast` | Cloud Scheduler, щодня 09:00 Europe/Kiev | Telegram (читає `mart.renewals_due`) |
+| `weeklyPayback` | Cloud Scheduler, пн 08:30 Europe/Kiev (+ `weeklyPaybackCheck` пн 12:30) | вкладки `Weekly` і `I_monthly` таблиці imposter metrics (секрети `ADAPTY_SECRET_KEY`, `SHEETS_SA_KEY`) |
+| `weeklyReport` | Cloud Scheduler, пн 09:00 Europe/Kiev | Telegram: revenue минулого тижня, прогноз на поточний, база, retention, органіка (читає `mart.*`, пише `raw.forecast_weekly`) |
 
-Секрети `revenueForecast` (Secret Manager): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `APPLE_ADS_PRIVATE_KEY` (spend за вчора; `--data-file ~/.secrets/imposter/apple-ads-private.pem`) —
+Секрети `weeklyReport` (Secret Manager): `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `APPLE_ADS_PRIVATE_KEY` (spend за вчора; `--data-file ~/.secrets/imposter/apple-ads-private.pem`) —
 `npx firebase-tools functions:secrets:set TELEGRAM_BOT_TOKEN --project imposter-who-s-the-spy`.
-Ручний запуск: `gcloud scheduler jobs run firebase-schedule-revenueForecast-us-central1 --location us-central1`.
+Ручний запуск: `gcloud scheduler jobs run firebase-schedule-weeklyReport-us-central1 --location us-central1`.
 
 ASSN перевіряються підписом Apple (`certs/AppleRootCA-G3.cer`, SHA-256 `63:34:3A:BF:…:91:79`), Sandbox теж пишеться — фільтр у `mart.notifications`.
 

@@ -74,7 +74,14 @@ async function fxDay(d: string): Promise<Row[] | null> {
 }
 
 async function refreshFx() {
-  const got = await Promise.all(lastDays(DAYS).map(async (d) => [d, await fxDay(d)] as const));
+  const got: [string, Row[] | null][] = await Promise.all(lastDays(DAYS).map(async (d) => [d, await fxDay(d)] as [string, Row[] | null]));
+  // Джерело іноді пропускає день (немає 2026-12-03) — беремо курс попереднього дня, інакше платежі цього дня без USD.
+  // Лише для днів, за якими вже є пізніший курс: «сьогодні» може просто ще не вийти.
+  const lastReady = got.reduce((m, [d, r]) => (r && d > m ? d : m), "");
+  for (let i = 1; i < got.length; i++) {
+    const [d, rows] = got[i], prev = got[i - 1][1];
+    if (!rows && prev && d < lastReady) got[i][1] = prev.map((r) => ({ ...r, date: d }));
+  }
   const ok = got.filter(([, rows]) => rows);
   await replaceDays("ref", "fx_daily", "date", ok.map(([d]) => d), ok.flatMap(([, rows]) => rows!));
 }
@@ -152,15 +159,32 @@ async function ascReport(token: string, d: string, type: "SUBSCRIBER" | "SALES")
   });
 }
 
-async function refreshAsc() {
+/** days — для ручного бекфілу (дні UTC підряд); за замовчуванням останні DAYS днів. */
+export async function refreshAsc(days = lastDays(DAYS)) {
   const token = ascToken(ascKey.value());
   const loaded_at = new Date().toISOString();
-  const days = lastDays(DAYS);
-  const [subs, sales] = await Promise.all(["SUBSCRIBER", "SALES"].map((type) =>
-    Promise.all(days.map(async (d) => [d, await ascReport(token, d, type as "SUBSCRIBER" | "SALES")] as const))));
+  // SUBSCRIBER-звіт за день R містить і рядки з Event Date R+1, тож рядки дня X лежать у звітах X−1 та X.
+  // Тягнемо на день більше і замінюємо лише ті X, для яких є обидва звіти (для сьогодні — лише X−1),
+  // інакше DELETE по event_date стирає рядки зі звіту, що вже випав з вікна.
+  const subReportDays = [new Date(Date.parse(days[0]) - 86400e3).toISOString().slice(0, 10), ...days];
+  const [subs, sales] = await Promise.all([
+    Promise.all(subReportDays.map(async (d) => [d, await ascReport(token, d, "SUBSCRIBER")] as const)),
+    Promise.all(days.map(async (d) => [d, await ascReport(token, d, "SALES")] as const)),
+  ]);
 
-  const subDays = subs.filter(([, r]) => r);
-  await replaceDays("raw", "asc_subscriber_daily", "event_date", subDays.map(([d]) => d), subDays.flatMap(([, rows]) => rows!.map((r) => ({
+  // 404 = «звіт ще не готовий» або «за день немає подій». Якщо за пізніший день звіт уже є — це друге:
+  // вважаємо звіт порожнім, інакше день після нього ніколи не завантажиться (так загубили 02.12.2026).
+  const lastReady = subs.reduce((m, [d, r]) => (r && d > m ? d : m), "");
+  for (const s of subs) if (!s[1] && s[0] < lastReady) (s as unknown as [string, unknown[]])[1] = [];
+
+  const nextDay = (d: string) => new Date(Date.parse(d) + 86400e3).toISOString().slice(0, 10);
+  const today = new Date().toISOString().slice(0, 10);
+  const got = new Set(subs.filter(([, r]) => r).map(([d]) => d));
+  const subEventDays = [...subReportDays, today].filter((x) =>
+    subReportDays.some((d) => nextDay(d) === x && got.has(d)) && (got.has(x) || x === today));
+  const subRows = subs.filter(([, r]) => r).flatMap(([, rows]) => rows!)
+    .filter((r) => subEventDays.includes(v(r["Event Date"]) ?? ""));
+  await replaceDays("raw", "asc_subscriber_daily", "event_date", subEventDays, subRows.map((r) => ({
     event_date: v(r["Event Date"]), subscriber_id: v(r["Subscriber ID"]),
     subscription_name: v(r["Subscription Name"]), subscription_apple_id: v(r["Subscription Apple ID"]),
     standard_duration: v(r["Standard Subscription Duration"]), offer_type: v(r["Subscription Offer Type"]),
@@ -169,7 +193,7 @@ async function refreshAsc() {
     proceeds_currency: v(r["Proceeds Currency"]), proceeds_reason: v(r["Proceeds Reason"]),
     device: v(r["Device"]), country: v(r["Country"]), refund: v(r["Refund"]),
     purchase_date: v(r["Purchase Date"]), units: Math.trunc(Number(v(r["Units"]) ?? 0)), loaded_at,
-  }))));
+  })));
 
   // Apple пише Begin Date як MM/DD/YYYY
   const mdy = (x?: string) => { const [m, d, y] = (x ?? "").trim().split("/"); return `${y}-${m}-${d}`; };
@@ -198,7 +222,7 @@ export async function refreshAll() {
   await runAll({ fx: refreshFx, appleAds: refreshAppleAds, asc: refreshAsc });
 }
 
-// 06:00 — до ранкового revenueForecast (09:00).
+// 06:00 — до weeklyPayback (пн 08:30) і weeklyReport (пн 09:00).
 export const refreshWarehouse = onSchedule(
   { schedule: "0 6 * * *", timeZone: TZ, region: REGION, secrets: [adsKey, ascKey], timeoutSeconds: 540, memory: "512MiB" },
   refreshAll,

@@ -2,11 +2,14 @@
 //   ingest                — застосунок: /app/install, /app/attribution, /app/txmap
 //   appstoreNotifications — App Store Server Notifications v2, які пересилає Adapty
 //                           («URL for forwarding raw Apple events»)
-//   revenueForecast       — щоранку прогноз net на день у Telegram (src/forecast.ts)
+//   weeklyReport          — пн 09:00 тижневий звіт і прогноз net на тиждень у Telegram (src/forecast.ts)
 //   refreshWarehouse      — щоранку оновлює Apple Ads spend, ASC-звіти, курси валют (src/refresh.ts)
-export { revenueForecast } from "./forecast";
+export { weeklyReport } from "./forecast";
 export { refreshWarehouse } from "./refresh";
-// refreshAdapty (src/adapty.ts) — експортувати після functions:secrets:set ADAPTY_SECRET_KEY, без секрету деплой падає
+//   weeklyPayback(Check)  — пн 08:30 вкладки Weekly і I_monthly у таблиці imposter metrics (src/weekly.ts, src/monthly.ts)
+export { weeklyPayback, weeklyPaybackCheck } from "./weekly";
+//   refreshAdapty         — щоранку Adapty Analytics API → raw.adapty_metrics_daily (src/adapty.ts)
+export { refreshAdapty } from "./adapty";
 import { readFileSync } from "fs";
 import { join } from "path";
 import { onRequest } from "firebase-functions/v2/https";
