@@ -1,5 +1,5 @@
 // Вкладка Weekly у таблиці imposter metrics: окупаємість і воронка ASA за тижневими когортами (тижні install, пн–нд, UTC).
-//   weeklyPayback      — пн і чт о 08:30 Kyiv
+//   weeklyPayback      — пн о 08:30 Kyiv; там же оновлюється вкладка I_monthly (src/monthly.ts)
 //   weeklyPaybackCheck — пн о 12:30 Kyiv: якщо сьогодні вкладка ще не оновлювалась, оновлює
 // Джерела:
 //   spend, installs — mart.spend (Apple Ads), spend × (1 + VAT): Apple Ads виставляє рахунок з українським ПДВ
@@ -12,11 +12,11 @@ import { onSchedule } from "firebase-functions/v2/scheduler";
 import { defineSecret } from "firebase-functions/params";
 import { logger } from "firebase-functions/v2";
 import { BigQuery } from "@google-cloud/bigquery";
-import { JWT } from "google-auth-library";
+import { SHEET_ID, sheetsClient, sheetsKey } from "./sheets";
+import { updateMonthly } from "./monthly";
 
 const TZ = "Europe/Kiev";
 const REGION = "us-central1";
-const SHEET_ID = "1Kdj2v-W7XDZAybH6TdXHWe61B_OaSWBnPff8xxf5tKI";
 const TAB = "Weekly";
 const FIRST_WEEK = "2026-09-21"; // перший тиждень з ASA-атрибуцією в Adapty (білд з Adapty SDK вийшов ~19.09)
 const ADS_VAT = 0.2;
@@ -26,7 +26,6 @@ const PRIOR = 0.6;
 const PRIOR_WEIGHT = 5;
 
 const adaptyKey = defineSecret("ADAPTY_SECRET_KEY");
-const sheetsKey = defineSecret("SHEETS_SA_KEY");
 const bq = new BigQuery();
 const ADAPTY = "https://api-admin.adapty.io/api/v1/client-api/metrics";
 
@@ -195,21 +194,11 @@ function layout(weeks: Week[], updated: string) {
   values.push([]);
   values.push(["Spend — Apple Ads × 1.2 (VAT). Installs — Apple Ads. Trials, net, paid subs — Adapty, только юзеры с атрибуцией на ASA-кампанию; net после комиссии Apple, налогов и refund."]);
   values.push(["D7 — net за первые 7 дней от install каждого юзера. Прогноз — для когорт с открытым D7: факт + ожидаемые списания trial → sub × шанс оплаты (по истории наших trials) + billing retry × 25%. Для закрытых прогноз = факт."]);
-  values.push(["Обновляется автоматически: пн 08:30 (проверка в 12:30) и чт 08:30, Киев."]);
+  values.push(["Обновляется автоматически: пн 08:30 (проверка в 12:30), Киев."]);
   return { values, formats, bold, cols: header.length };
 }
 
 // ── Google Sheets API ──────────────────────────────────────────────────────
-async function sheetsClient() {
-  const key = JSON.parse(sheetsKey.value());
-  const jwt = new JWT({ email: key.client_email, key: key.private_key, scopes: ["https://www.googleapis.com/auth/spreadsheets"] });
-  const base = `https://sheets.googleapis.com/v4/spreadsheets/${SHEET_ID}`;
-  return async (method: string, path: string, body?: unknown) => {
-    const res = await jwt.request({ url: base + path, method: method as any, data: body });
-    return res.data as any;
-  };
-}
-
 async function tabId(api: Awaited<ReturnType<typeof sheetsClient>>) {
   const meta = await api("GET", "?fields=sheets.properties");
   const found = meta.sheets.find((s: any) => s.properties.title === TAB);
@@ -262,18 +251,25 @@ export async function updateWeekly() {
   await write(await collect());
 }
 
+// Weekly і I_monthly незалежні: падіння однієї не блокує іншу, але функція падає, щоб спрацював retry.
+async function updateAll() {
+  const results = await Promise.allSettled([updateWeekly(), updateMonthly()]);
+  const failed = results.flatMap((r, i) => (r.status === "rejected" ? [[["Weekly", "I_monthly"][i], r.reason] as const] : []));
+  for (const [tab, e] of failed) logger.error(`${tab} update failed`, e);
+  if (failed.length) throw new Error(`update failed: ${failed.map(([t]) => t).join(", ")}`);
+}
+
 const opts = { timeZone: TZ, region: REGION, secrets: [adaptyKey, sheetsKey], timeoutSeconds: 300, retryCount: 1 };
 
 export const WEEKLY_URL = `https://docs.google.com/spreadsheets/d/${SHEET_ID}/edit#gid=1305537659`;
-export const WEEKLY_DAYS = ["Mon", "Thu"]; // має збігатися з розкладом weeklyPayback
 
-// 08:30 — після refreshWarehouse (06:00) і до Telegram-звіту revenueForecast (09:00), який у ці дні дає посилання.
-export const weeklyPayback = onSchedule({ ...opts, schedule: "30 8 * * 1,4" }, updateWeekly);
+// 08:30 — після refreshWarehouse (06:00) і до тижневого Telegram-звіту weeklyReport (09:00), який дає посилання.
+export const weeklyPayback = onSchedule({ ...opts, schedule: "30 8 * * 1" }, updateAll);
 
 export const weeklyPaybackCheck = onSchedule({ ...opts, schedule: "30 12 * * 1" }, async () => {
   const today = kyivNow().slice(0, 10);
   const last = await lastUpdated();
   if (last?.startsWith(today)) { logger.info("weekly sheet already updated today", { last }); return; }
   logger.warn("weekly sheet not updated at 10:30, updating now", { last });
-  await updateWeekly();
+  await updateAll();
 });

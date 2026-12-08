@@ -170,7 +170,7 @@ CREATE TABLE IF NOT EXISTS raw.adapty_metrics_daily (
 )
 CLUSTER BY date, segmentation;
 
--- Ранковий прогноз бота (functions revenueForecast): наступного дня порівнюємо з фактом і пояснюємо різницю.
+-- Ранковий прогноз бота (колишня functions revenueForecast, з 2026-12 не пишеться — див. raw.forecast_weekly).
 -- pending — оплати, яких на момент прогнозу ще чекали, з шансом, за яким їх порахували. Перезапуск дня дає
 -- ще один рядок — беремо останній за created_at.
 CREATE TABLE IF NOT EXISTS raw.forecast_daily (
@@ -179,6 +179,16 @@ CREATE TABLE IF NOT EXISTS raw.forecast_daily (
   already_usd   FLOAT64 NOT NULL,  -- вже списано на момент прогнозу
   pending       ARRAY<STRUCT<original_transaction_id STRING, due_at TIMESTAMP, kind STRING, country STRING,
                              net_usd FLOAT64, chance FLOAT64>>,
+  created_at    TIMESTAMP NOT NULL
+);
+
+-- Тижневий прогноз бота (functions weeklyReport): наступного понеділка порівнюємо з фактом.
+-- active_subs — активні підписки на момент звіту, для «+N за тиждень».
+CREATE TABLE IF NOT EXISTS raw.forecast_weekly (
+  week_start    DATE NOT NULL,     -- понеділок (UTC) тижня прогнозу
+  forecast_usd  FLOAT64 NOT NULL,
+  already_usd   FLOAT64 NOT NULL,  -- вже списано на момент прогнозу
+  active_subs   INT64,
   created_at    TIMESTAMP NOT NULL
 );
 
@@ -427,7 +437,7 @@ FROM t
 LEFT JOIN mart.users u USING (user_id);
 
 -- Один рядок на платіжний період, що закінчується (trial або тиждень підписки): чи оплачено продовження
--- і скільки чекаємо net. Читає функція revenueForecast (щоденний прогноз у Telegram).
+-- і скільки чекаємо net. Читає функція weeklyReport (тижневий прогноз у Telegram).
 CREATE OR REPLACE VIEW mart.renewals_due AS
 WITH renewal AS (
   -- renewalPrice є тільки в payload: скільки Apple спише наступного разу (валюта покупця × 1000).
@@ -579,7 +589,8 @@ WITH asc_i AS (
     SUM(IF(product_type = '1F', units, 0)) AS first_downloads,
     SUM(IF(product_type = '3F', units, 0)) AS redownloads
   FROM raw.asc_sales_daily
-  WHERE product_type IN ('1F', '3F')
+  -- Звіт ASC — по всьому vendor-акаунту (Dark Stories, Plant Disease…): лише Imposter.
+  WHERE product_type IN ('1F', '3F') AND apple_identifier = '6762550306'
   GROUP BY 1, 2
 ),
 ads AS (
@@ -617,4 +628,8 @@ SELECT
     * IF(s.proceeds_currency = 'USD', 1, fxp.usd_per_unit)   AS net_usd
 FROM raw.asc_subscriber_daily s
 LEFT JOIN ref.fx_daily fxc ON fxc.date = s.event_date AND fxc.currency = s.customer_currency
-LEFT JOIN ref.fx_daily fxp ON fxp.date = s.event_date AND fxp.currency = s.proceeds_currency;
+LEFT JOIN ref.fx_daily fxp ON fxp.date = s.event_date AND fxp.currency = s.proceeds_currency
+-- SUBSCRIBER-звіт — по всьому vendor-акаунту (напр. Yearly Offer від Plant Disease) і без App Apple ID:
+-- лишаємо підписки з групи Imposter (parent IMPOSTER_SPY_001 у SALES) або з назвою «Imposter…».
+WHERE STARTS_WITH(s.subscription_name, 'Imposter')
+   OR s.subscription_apple_id IN (SELECT apple_identifier FROM raw.asc_sales_daily WHERE parent_identifier = 'IMPOSTER_SPY_001');

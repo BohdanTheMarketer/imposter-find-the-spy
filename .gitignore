@@ -34,3 +34,6 @@ skills-lock.json
 ImposterGame/Secrets.xcconfig
 # Auto-regenerated on every build from Secrets.xcconfig (see project.yml preBuildScripts)
 ImposterGame/Generated/
+
+# Python venv для analytics/loaders
+analytics/loaders/.venv/
