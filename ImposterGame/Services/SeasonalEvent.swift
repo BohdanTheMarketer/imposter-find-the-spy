@@ -1,4 +1,5 @@
 import Foundation
+import UIKit
 
 /// Time-boxed, optionally region-gated word pack (Halloween, Christmas, ...). The single place
 /// to switch an event on or off: the pack shows only inside `start..<end` and only for device
@@ -7,8 +8,15 @@ import Foundation
 /// `CategoryLoader.resolvedLocaleFolders`).
 ///
 /// Cleanup once an event is over: drop it from `all`, delete `WordPacks/*/<slug>.json`, its
-/// colors in DesignSystem.swift (`// MARK: - Seasonal`) and its strings.
+/// `<name>_<assetSuffix>` images in Resources/Assets.xcassets/Seasonal, its colors in
+/// DesignSystem.swift (`// MARK: - Seasonal`) and its line in scripts/validate_wordpacks.sh.
 struct SeasonalEvent {
+    enum Decoration {
+        case none
+        /// Falling snow plus the optional `corner_garland_<assetSuffix>` image in the top corners.
+        case snow
+    }
+
     /// Word-pack file name (`WordPacks/<locale>/<slug>.json`) and the analytics identifier.
     let slug: String
     /// Inclusive, UTC.
@@ -21,25 +29,30 @@ struct SeasonalEvent {
     let excludedRegions: Set<String>
     /// Shown on the imposter's role card while this pack is played, instead of the spy.
     let imposterEmoji: String
-    /// Adds `View.seasonalDecoration()` (cobwebs) to the game screens while active.
-    let decoratesScreens: Bool
+    /// Added by `View.seasonalDecoration()` to the game screens while active.
+    let decoration: Decoration
+    /// Seasonal variants of bundled images are named `<base>_<assetSuffix>` (BrandLogo, player
+    /// avatars, corner decor). A missing variant falls back to the regular image, so art can ship
+    /// in any release while the event is running.
+    let assetSuffix: String?
 
-    static let halloween2026 = SeasonalEvent(
-        slug: "halloween",
-        start: utcDate(2026, 10, 20),
-        end: utcDate(2026, 11, 3), // keeps Día de Muertos (Nov 1–2) for MX
+    static let christmas2026 = SeasonalEvent(
+        slug: "christmas",
+        start: utcDate(2026, 12, 15),
+        end: utcDate(2027, 1, 8), // keeps Día de Reyes (Jan 6) for MX
         regions: nil,
-        // Turkey and Muslim-majority markets, where a Halloween pack risks negative reviews.
+        // Muslim-majority markets. Turkey stays in: its pack is framed as New Year (Yılbaşı).
         excludedRegions: [
-            "TR", "SA", "AE", "QA", "KW", "BH", "OM", "IR", "IQ", "PK", "AF",
+            "SA", "AE", "QA", "KW", "BH", "OM", "IR", "IQ", "PK", "AF",
             "EG", "DZ", "MA", "TN", "LY", "JO", "ID", "MY", "BD"
         ],
-        imposterEmoji: "🎃",
-        decoratesScreens: true
+        imposterEmoji: "🎅",
+        decoration: .snow,
+        assetSuffix: "xmas"
     )
 
     /// Every event the app knows about; active ones are pinned above the regular packs, in this order.
-    static let all: [SeasonalEvent] = [.halloween2026]
+    static let all: [SeasonalEvent] = [.christmas2026]
 
     static var active: [SeasonalEvent] {
         all.filter { $0.isActive() }
@@ -68,6 +81,20 @@ struct SeasonalEvent {
     static func reportEligibility() {
         let eligible = all.contains { $0.isScheduled() }
         AnalyticsService.setUserProperty(eligible ? "true" : "false", for: "seasonal_event_eligible")
+    }
+
+    // MARK: - Seasonal images
+
+    /// The active event's variant of a bundled image (`<baseName>_<assetSuffix>` in an asset
+    /// catalog), or `nil` when no event is active or the variant isn't in the bundle.
+    static func seasonalImage(for baseName: String) -> UIImage? {
+        for event in active {
+            guard let suffix = event.assetSuffix else { continue }
+            if let image = UIImage(named: "\(baseName)_\(suffix)") {
+                return image
+            }
+        }
+        return nil
     }
 
     // MARK: - QA

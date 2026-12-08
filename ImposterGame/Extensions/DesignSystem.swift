@@ -52,27 +52,33 @@ extension Color {
     static let gameplayButtonSecondary = Color.appSurface2
 
     // MARK: - Seasonal
-    // Event pack card (`CategoryCard` when `category.isEvent`). Retune per event; currently Halloween.
-    static let seasonalAccent = Color(red: 1.0, green: 0.478, blue: 0.102) // #FF7A1A
-    static let seasonalSurfaceTop = Color(red: 0.169, green: 0.071, blue: 0.251) // #2B1240
-    static let seasonalSurfaceBottom = Color(red: 0.102, green: 0.059, blue: 0.180) // #1A0F2E
+    // Event pack card (`CategoryCard` when `category.isEvent`). Retune per event; currently Christmas.
+    // Green and gold rather than red: the screens already sit on a red gradient.
+    static let seasonalAccent = Color(red: 0.961, green: 0.773, blue: 0.259) // #F5C542
+    /// Text and icons drawn on `seasonalAccent` (white is unreadable on gold).
+    static let seasonalOnAccent = Color(red: 0.039, green: 0.149, blue: 0.125) // #0A2620
+    static let seasonalSurfaceTop = Color(red: 0.059, green: 0.231, blue: 0.180) // #0F3B2E
+    static let seasonalSurfaceBottom = Color(red: 0.039, green: 0.149, blue: 0.125) // #0A2620
 }
 
 // MARK: - Seasonal decoration
 
 extension View {
-    /// Cobwebs in the top corners while an event with `decoratesScreens` is active (`SeasonalEvent`).
-    /// Purely decorative: never intercepts taps. Keep it off onboarding and paywalls.
+    /// Event decoration on the game screens while an event with a `decoration` is active
+    /// (`SeasonalEvent`). Purely decorative: never intercepts taps. Keep it off onboarding and paywalls.
     func seasonalDecoration() -> some View {
-        overlay(alignment: .top) {
-            if SeasonalEvent.active.contains(where: \.decoratesScreens) {
-                HStack(alignment: .top) {
-                    CornerCobweb()
-                        .frame(width: 120, height: 120)
-                    Spacer()
-                    CornerCobweb()
-                        .frame(width: 92, height: 92)
-                        .scaleEffect(x: -1, y: 1)
+        overlay {
+            if SeasonalEvent.active.contains(where: { $0.decoration == .snow }) {
+                ZStack(alignment: .top) {
+                    Snowfall()
+                    HStack(alignment: .top) {
+                        CornerGarland()
+                            .frame(width: 150, height: 150)
+                        Spacer()
+                        CornerGarland()
+                            .frame(width: 150, height: 150)
+                            .scaleEffect(x: -1, y: 1)
+                    }
                 }
                 .ignoresSafeArea()
                 .allowsHitTesting(false)
@@ -82,33 +88,125 @@ extension View {
     }
 }
 
-/// Quarter-circle web anchored at the top-leading corner: radial spokes plus threads that sag
-/// toward the corner between neighbouring spokes.
-private struct CornerCobweb: View {
-    private let spokeCount = 5
-    private let ringCount = 4
+/// Top-leading corner decoration: the bundled `corner_garland_<suffix>` art when present, else a
+/// string of fairy lights drawn in code. The wire runs below the 38 pt header buttons, not over them.
+private struct CornerGarland: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let bulbColors: [Color] = [
+        .seasonalAccent,
+        Color(red: 0.506, green: 0.882, blue: 0.565), // #81E190
+        .white,
+        Color(red: 1.0, green: 0.627, blue: 0.275) // #FFA046
+    ]
+    private static let bulbCount = 7
 
     var body: some View {
-        Canvas { context, size in
-            let radius = min(size.width, size.height)
-            let angles = (0..<spokeCount).map { Double($0) / Double(spokeCount - 1) * (.pi / 2) }
-            func point(_ angle: Double, _ r: CGFloat) -> CGPoint {
-                CGPoint(x: r * CGFloat(cos(angle)), y: r * CGFloat(sin(angle)))
-            }
-
-            var web = Path()
-            for angle in angles {
-                web.move(to: .zero)
-                web.addLine(to: point(angle, radius))
-            }
-            for ring in 1...ringCount {
-                let r = radius * CGFloat(ring) / CGFloat(ringCount + 1) * 1.15
-                web.move(to: point(angles[0], r))
-                for (from, to) in zip(angles, angles.dropFirst()) {
-                    web.addQuadCurve(to: point(to, r), control: point((from + to) / 2, r * 0.82))
+        if let art = SeasonalEvent.seasonalImage(for: "corner_garland") {
+            Image(uiImage: art)
+                .resizable()
+                .scaledToFit()
+        } else if reduceMotion {
+            Canvas { context, size in draw(in: &context, size: size, time: 0) }
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 12.0)) { timeline in
+                Canvas { context, size in
+                    draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
                 }
             }
-            context.stroke(web, with: .color(.white.opacity(0.22)), lineWidth: 0.8)
+        }
+    }
+
+    /// Quadratic droop from the left edge to the top edge of the box.
+    private func point(_ t: CGFloat, in size: CGSize) -> CGPoint {
+        let start = CGPoint(x: 0, y: size.height)
+        let control = CGPoint(x: size.width * 0.57, y: size.height * 0.57)
+        let end = CGPoint(x: size.width, y: 0)
+        let u = 1 - t
+        return CGPoint(
+            x: u * u * start.x + 2 * u * t * control.x + t * t * end.x,
+            y: u * u * start.y + 2 * u * t * control.y + t * t * end.y
+        )
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize, time: Double) {
+        var wire = Path()
+        wire.move(to: point(0, in: size))
+        for step in 1...24 {
+            wire.addLine(to: point(CGFloat(step) / 24, in: size))
+        }
+        context.stroke(wire, with: .color(Color.seasonalSurfaceTop.opacity(0.9)), lineWidth: 1.6)
+
+        let radius = max(3, size.width / 40)
+        for index in 0..<Self.bulbCount {
+            let t = (CGFloat(index) + 0.6) / CGFloat(Self.bulbCount)
+            let center = point(t, in: size)
+            let color = Self.bulbColors[index % Self.bulbColors.count]
+            // Neighbouring bulbs twinkle out of phase; Reduce Motion keeps them all lit.
+            let glow = reduceMotion ? 1.0 : 0.65 + 0.35 * sin(time * 2.2 + Double(index) * 1.7)
+            let halo = CGRect(x: center.x - radius * 2.4, y: center.y - radius * 2.4, width: radius * 4.8, height: radius * 4.8)
+            context.fill(Path(ellipseIn: halo), with: .color(color.opacity(0.22 * glow)))
+            let bulb = CGRect(x: center.x - radius, y: center.y - radius * 0.4, width: radius * 2, height: radius * 2.6)
+            context.fill(Path(ellipseIn: bulb), with: .color(color.opacity(0.55 + 0.45 * glow)))
+        }
+    }
+}
+
+/// Light snowfall drawn in one Canvas. Flakes are seeded, so every screen shows the same pattern
+/// and there is no per-flake state; with Reduce Motion the flakes stay still.
+private struct Snowfall: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private struct Flake {
+        let x: CGFloat
+        let y: CGFloat
+        let radius: CGFloat
+        let speed: Double
+        let sway: CGFloat
+        let swayRate: Double
+        let opacity: Double
+    }
+
+    private static let flakes: [Flake] = {
+        var seed: UInt64 = 0x5EED
+        func next() -> Double {
+            seed = seed &* 6364136223846793005 &+ 1442695040888963407
+            return Double(seed >> 11) / Double(1 << 53)
+        }
+        return (0..<36).map { _ in
+            Flake(
+                x: CGFloat(next()),
+                y: CGFloat(next()),
+                radius: 1.2 + CGFloat(next()) * 2.0,
+                speed: 18 + next() * 27,
+                sway: 6 + CGFloat(next()) * 12,
+                swayRate: 0.3 + next() * 0.6,
+                opacity: 0.30 + next() * 0.45
+            )
+        }
+    }()
+
+    var body: some View {
+        if reduceMotion {
+            Canvas { context, size in draw(in: &context, size: size, time: 0) }
+        } else {
+            TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
+                Canvas { context, size in
+                    draw(in: &context, size: size, time: timeline.date.timeIntervalSinceReferenceDate)
+                }
+            }
+        }
+    }
+
+    private func draw(in context: inout GraphicsContext, size: CGSize, time: Double) {
+        let travel = size.height + 20
+        guard travel > 0 else { return }
+        for flake in Self.flakes {
+            let fallen = (Double(flake.y * travel) + time * flake.speed).truncatingRemainder(dividingBy: Double(travel))
+            let x = flake.x * size.width + flake.sway * CGFloat(sin(time * flake.swayRate + Double(flake.x) * 6.28))
+            let y = CGFloat(fallen) - 10
+            let rect = CGRect(x: x - flake.radius, y: y - flake.radius, width: flake.radius * 2, height: flake.radius * 2)
+            context.fill(Path(ellipseIn: rect), with: .color(.white.opacity(flake.opacity)))
         }
     }
 }
@@ -350,8 +448,12 @@ enum PlayerProfiles {
         loadBundledImage(named: fullPortraitBaseName(for: avatarIndex))
     }
 
-    /// Loads avatar image by basename across common image extensions.
+    /// Loads avatar image by basename across common image extensions. While a seasonal event is
+    /// active, its `<baseName>_<suffix>` variant wins when bundled (see `SeasonalEvent.seasonalImage`).
     static func loadBundledImage(named baseName: String) -> UIImage? {
+        if let seasonal = SeasonalEvent.seasonalImage(for: baseName) {
+            return seasonal
+        }
         if let image = UIImage(named: baseName) {
             return image
         }

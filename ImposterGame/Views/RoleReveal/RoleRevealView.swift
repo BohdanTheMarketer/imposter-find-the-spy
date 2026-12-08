@@ -317,7 +317,7 @@ struct RoleRevealView: View {
 
 /// Vector mark for the imposter role — not a player photo; reads as a disguise / hidden identity.
 private struct ImposterRevealBrandMark: View {
-    /// Spy by default; seasonal packs swap it (e.g. a pumpkin for Halloween).
+    /// Spy by default; seasonal packs swap it (e.g. Santa for Christmas).
     var emoji: String = "🕵️"
 
     private let fillGradient = LinearGradient(

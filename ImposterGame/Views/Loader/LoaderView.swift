@@ -291,8 +291,14 @@ struct LoaderView: View {
 
             // Logo with shine overlay
             ZStack {
-                Image("BrandLogo")
-                    .resizable()
+                // The active seasonal event's logo (`BrandLogo_<suffix>`) when bundled.
+                Group {
+                    if let seasonalLogo = SeasonalEvent.seasonalImage(for: "BrandLogo") {
+                        Image(uiImage: seasonalLogo).resizable()
+                    } else {
+                        Image("BrandLogo").resizable()
+                    }
+                }
                     .scaledToFill()
                     .scaleEffect(logoBreathing)
 
