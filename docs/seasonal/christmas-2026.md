@@ -63,6 +63,12 @@
 | Portuguese (Brazil) | Natal: o Papai Noel falso | Descubra o Papai Noel falso na ceia | Pack de Natal grátis: ceia, amigo secreto e um impostor. Jogue com a família e os amigos até 7 de janeiro. |
 | Turkish | Yılbaşı: sahte Noel Baba | Yılbaşı partisinde sahtekârı bulun | Ücretsiz Yılbaşı paketi: çam ağacı, piyango ve bir sahtekâr. Aile ve arkadaşlarla 7 Ocak'a kadar oyna. |
 
+## Іконка застосунку
+
+- `AppIcon` — детектив з лупою на синьому фоні, звичайна версія.
+- `AppIcon-Xmas` — він же в шапці Санти. Лежить у білді як альтернативна іконка (для Product Page Optimization), сама не вмикається.
+- `BrandLogo` / `BrandLogo_xmas` — ті самі зображення на loader-і; святкове перемикається автоматично за датами івенту.
+
 ## QA (TestFlight)
 
 1. На екрані гравців: меню гравця → admin-поле → `admin_event_on`. Івент вмикається незалежно від дат і регіону. `admin_event_auto` повертає реальний розклад, `admin_debug_status` показує `activeEvents`.
@@ -81,5 +87,6 @@
 - `christmas2026` із `SeasonalEvent.all`;
 - `WordPacks/*/christmas.json`;
 - папку `Resources/Assets.xcassets/Seasonal`;
+- `AppIcon-Xmas.appiconset` і його назву в `ASSETCATALOG_COMPILER_ALTERNATE_APPICON_NAMES` (`project.yml`, `project.pbxproj`);
 - рядок `christmas` у `scripts/validate_wordpacks.sh`;
 - кольори в `// MARK: - Seasonal` перенастроїти під наступний івент.
